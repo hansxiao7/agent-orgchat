@@ -106,7 +106,7 @@ test('initialize advertises the channel capability and tools', async () => {
   assert.deepEqual(init.capabilities.experimental, { 'claude/channel': {} });
   assert.match(init.instructions, /NOT from your user/);
   const list = await a.rpc('tools/list');
-  assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['list_peers', 'read_inbox', 'send', 'wait_for_message', 'whoami']);
+  assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['leave_trace', 'list_peers', 'read_inbox', 'read_traces', 'send', 'wait_for_message', 'whoami']);
 });
 
 test('two sessions in one org can discover each other and exchange messages', async () => {

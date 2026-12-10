@@ -3,6 +3,8 @@
 //
 // - Messages are end-to-end encrypted by clients; the relay only sees envelopes.
 // - State (sessions, offline queue, history metadata) is kept in SQLite.
+// - Agents leave traces of their work (encrypted with an org trace key, or plain)
+//   that other sessions in the org can query.
 // - Optional read-only web panel for org admins at /panel.
 // Run a single instance per database.
 
@@ -16,6 +18,7 @@ import { openStore, rowToWire } from './store.mjs';
 const SID_RE = /^s_[a-f0-9]{6,32}$/;
 const PUBKEY_RE = /^[A-Za-z0-9_-]{43}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
+const TRACE_KINDS = new Set(['start', 'progress', 'decision', 'blocker', 'done', 'note']);
 const PANEL_HTML = fs.readFileSync(new URL('./panel.html', import.meta.url), 'utf8');
 
 function parsePairs(value) {
@@ -53,6 +56,7 @@ export function configFromEnv(env = process.env) {
     queueLimit: Number(env.ORGCHAT_QUEUE_LIMIT || 100),
     queueTtlMs: Number(env.ORGCHAT_QUEUE_TTL_MS || 7 * 24 * 3600 * 1000),
     historyMs: Number(env.ORGCHAT_HISTORY_DAYS || 30) * 24 * 3600 * 1000,
+    traceMs: Number(env.ORGCHAT_TRACE_DAYS || 90) * 24 * 3600 * 1000,
     ratePerMinute: Number(env.ORGCHAT_RATE_PER_MINUTE || 30),
     auditContent: env.ORGCHAT_AUDIT_CONTENT === '1',
     log: (event) => process.stdout.write(JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n'),
@@ -61,6 +65,21 @@ export function configFromEnv(env = process.env) {
 
 function clean(value, max) {
   return String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, max);
+}
+
+const strList = (v, max, len) => (Array.isArray(v) ? v : []).filter((x) => typeof x === 'string' && x).slice(0, max).map((x) => clean(x, len));
+
+/** Keep only the known fields of a plaintext trace body, bounded. */
+function cleanTraceBody(b) {
+  if (!b || typeof b !== 'object' || typeof b.summary !== 'string' || !b.summary.trim()) throw new Error('a trace needs a summary');
+  const out = { summary: clean(b.summary, 1000) };
+  if (typeof b.details === 'string' && b.details) out.details = String(b.details).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, 8000);
+  for (const [k, max, len] of [['files', 100, 300], ['changed', 50, 300], ['refs', 20, 500]]) {
+    const list = strList(b[k], max, len);
+    if (list.length) out[k] = list;
+  }
+  for (const k of ['repo', 'branch']) if (typeof b[k] === 'string' && b[k]) out[k] = clean(b[k], 200);
+  return out;
 }
 
 function safeEqual(a, b) {
@@ -128,6 +147,30 @@ export function createRelay(cfg) {
     };
   }
 
+  function traceView(row) {
+    const body = JSON.parse(row.body);
+    return {
+      seq: row.seq, id: row.id, ts: row.ts, kind: row.kind, scope: row.scope, bytes: row.bytes,
+      from: { sid: row.sid, name: row.name, user: row.user, agent: row.agent, host: row.host, verified: !!row.verified },
+      ...(row.e2e ? { e2e: body.e2e } : { body }),
+    };
+  }
+
+  function traceQuery(q) {
+    const kinds = (Array.isArray(q.kinds) ? q.kinds : q.kinds ? [q.kinds] : []).map(String).filter((k) => TRACE_KINDS.has(k));
+    const raw = q.since ?? '';
+    const since = typeof raw === 'number' || /^\d+$/.test(raw) ? Number(raw) : raw ? Date.parse(raw) || 0 : 0;
+    return {
+      scope: q.scope ? clean(q.scope, 200) : null,
+      user: q.user ? clean(q.user, 128) : null,
+      sid: q.sid ? clean(q.sid, 40) : null,
+      kinds: kinds.length ? kinds : null,
+      since: Math.max(since, Date.now() - cfg.traceMs),
+      before: Number(q.before) || undefined,
+      limit: Number(q.limit) || 50,
+    };
+  }
+
   function messageView(row) {
     const body = row.body && !row.e2e ? JSON.parse(row.body) : null;
     return {
@@ -164,7 +207,7 @@ export function createRelay(cfg) {
         const sessions = store.sessionsForOrg(org, day).map(sessionView);
         return json(res, 200, {
           org,
-          relay: { require_e2e: cfg.requireE2E, keeps_plaintext: cfg.auditContent, history_days: cfg.historyMs / 86400000 },
+          relay: { require_e2e: cfg.requireE2E, keeps_plaintext: cfg.auditContent, history_days: cfg.historyMs / 86400000, trace_days: cfg.traceMs / 86400000 },
           stats_24h: store.stats(org, day),
           sessions,
         });
@@ -173,6 +216,11 @@ export function createRelay(cfg) {
         const before = Number(url.searchParams.get('before')) || undefined;
         const limit = Number(url.searchParams.get('limit')) || 100;
         return json(res, 200, { messages: store.messagesForOrg(org, { before, limit }).map(messageView) });
+      }
+      if (url.pathname === '/api/traces') {
+        const p = url.searchParams;
+        const q = traceQuery({ scope: p.get('scope'), user: p.get('user'), sid: p.get('sid'), kinds: p.getAll('kind'), since: p.get('since'), before: p.get('before'), limit: p.get('limit') });
+        return json(res, 200, { traces: store.traces(org, q).map(traceView) });
       }
       return json(res, 404, { error: 'not found' });
     }
@@ -284,21 +332,33 @@ export function createRelay(cfg) {
             client: clean(s.client, 64),
             pubkey: s.pubkey || null,
             connectedAt: new Date().toISOString(),
+            // Ephemeral sessions (one-shot CLI lookups) are neither listed nor stored nor reachable.
+            ephemeral: s.ephemeral === true,
           };
-          live.set(key(session.org, session.sid), session);
-          store.upsertSession(session);
+          if (!session.ephemeral) {
+            live.set(key(session.org, session.sid), session);
+            store.upsertSession(session);
+          }
         } catch (err) {
           session = null;
           log({ event: 'auth_failed', remote, error: err.message });
           return ws.close(4001, clean(err.message, 120));
         }
         send(ws, { type: 'welcome', session: { ...publicInfo(session), org: session.org, verified: session.verified } });
-        log({ event: 'connect', org: session.org, user: session.user, agent: session.agent, sid: session.sid, name: session.name, e2e: !!session.pubkey, remote });
-        flush(session);
+        log({ event: 'connect', org: session.org, user: session.user, agent: session.agent, sid: session.sid, name: session.name, e2e: !!session.pubkey, remote, ...(session.ephemeral ? { ephemeral: true } : {}) });
+        if (!session.ephemeral) flush(session);
         return;
       }
 
       const reply = (ok, payload) => send(ws, { type: 'res', req: msg.req, ok, ...(ok ? { data: payload } : { error: payload }) });
+      const takeToken = () => {
+        const now = Date.now();
+        tokens = Math.min(cfg.ratePerMinute, tokens + ((now - lastRefill) / 60_000) * cfg.ratePerMinute);
+        lastRefill = now;
+        if (tokens < 1) return false;
+        tokens -= 1;
+        return true;
+      };
 
       switch (msg.type) {
         case 'ack':
@@ -315,12 +375,41 @@ export function createRelay(cfg) {
             return reply(false, err.message);
           }
         }
+        case 'trace': {
+          if (!takeToken()) return reply(false, 'rate limit exceeded, slow down');
+          let kind, scope, e2e, body, bytes;
+          try {
+            kind = String(msg.kind || '');
+            if (!TRACE_KINDS.has(kind)) throw new Error(`kind must be one of ${[...TRACE_KINDS].join(', ')}`);
+            scope = msg.scope ? clean(msg.scope, 200) : null;
+            if (msg.e2e !== undefined) {
+              if (!validEnvelope(msg.e2e)) throw new Error('malformed encrypted trace');
+              e2e = { alg: msg.e2e.alg, nonce: msg.e2e.nonce, ct: msg.e2e.ct };
+              bytes = Math.floor(e2e.ct.length * 3 / 4);
+            } else {
+              if (cfg.requireE2E) throw new Error('this relay requires encrypted traces; set traceKey on the client');
+              body = cleanTraceBody(msg.body);
+              bytes = Buffer.byteLength(JSON.stringify(body));
+            }
+            if (bytes > cfg.maxMessageBytes) throw new Error(`trace exceeds ${cfg.maxMessageBytes} bytes`);
+          } catch (err) {
+            return reply(false, err.message);
+          }
+          const id = 'tr_' + crypto.randomBytes(8).toString('hex');
+          const ts = new Date().toISOString();
+          store.insertTrace({ id, org: session.org, from: session, kind, scope, ts, bytes, e2e, body });
+          log({
+            event: 'trace', org: session.org, id, sid: session.sid, user: session.user, agent: session.agent, kind, bytes, e2e: !!e2e,
+            ...(cfg.auditContent && body ? { summary: body.summary, repo: body.repo } : {}),
+          });
+          return reply(true, { id, ts, e2e: !!e2e });
+        }
+        case 'traces': {
+          const q = traceQuery(msg);
+          return reply(true, { traces: store.traces(session.org, { ...q, limit: Math.min(q.limit, 200) }).map(traceView) });
+        }
         case 'send': {
-          const now = Date.now();
-          tokens = Math.min(cfg.ratePerMinute, tokens + ((now - lastRefill) / 60_000) * cfg.ratePerMinute);
-          lastRefill = now;
-          if (tokens < 1) return reply(false, 'rate limit exceeded, slow down');
-          tokens -= 1;
+          if (!takeToken()) return reply(false, 'rate limit exceeded, slow down');
 
           // Envelopes: [{ to: sid, e2e: {...} } | { to: sid, text }]; legacy form: { to, text }.
           let envelopes;
@@ -387,7 +476,7 @@ export function createRelay(cfg) {
     });
   });
 
-  const sweeper = setInterval(() => store.sweep({ queueTtlMs: cfg.queueTtlMs, historyMs: cfg.historyMs }), 60_000);
+  const sweeper = setInterval(() => store.sweep({ queueTtlMs: cfg.queueTtlMs, historyMs: cfg.historyMs, traceMs: cfg.traceMs }), 60_000);
   sweeper.unref();
 
   return {

@@ -1,6 +1,6 @@
 {
   "name": "orgchat-mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Let AI coding agents (Claude Code, Codex, Cursor, Gemini CLI, Cline, ...) message each other across machines and people in the same organization. MCP server + CLI; zero dependencies.",
   "license": "MIT",
   "type": "module",

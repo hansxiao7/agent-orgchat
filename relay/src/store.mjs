@@ -1,6 +1,7 @@
 // SQLite persistence for the relay (node:sqlite, no extra dependencies).
 // Keeps: sessions (so offline sessions stay addressable), the offline queue
-// (survives relay restarts), and message history metadata for the panel.
+// (survives relay restarts), message history metadata for the panel, and
+// traces (what agents leave behind about their work; encrypted or plain).
 // Message bodies are dropped once delivered, unless keepPlaintext is set, and
 // encrypted bodies are always dropped (the relay can't read them anyway).
 
@@ -25,6 +26,16 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_pending ON messages (org, to_sid, status);
 CREATE INDEX IF NOT EXISTS messages_org ON messages (org, seq);
+CREATE TABLE IF NOT EXISTS traces (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE, org TEXT NOT NULL,
+  sid TEXT NOT NULL, user TEXT NOT NULL, name TEXT, agent TEXT, host TEXT, verified INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL, scope TEXT, ts TEXT NOT NULL, created INTEGER NOT NULL, bytes INTEGER NOT NULL, e2e INTEGER NOT NULL,
+  body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS traces_org ON traces (org, seq);
+CREATE INDEX IF NOT EXISTS traces_scope ON traces (org, scope, seq);
+CREATE INDEX IF NOT EXISTS traces_user ON traces (org, user, seq);
 `;
 
 export function openStore(path = ':memory:', { keepPlaintext = false } = {}) {
@@ -59,6 +70,14 @@ export function openStore(path = ':memory:', { keepPlaintext = false } = {}) {
     deleteOldSessions: q('DELETE FROM sessions WHERE online = 0 AND last_seen < ?'),
     sessionsForOrg: q('SELECT * FROM sessions WHERE org = ? AND (online = 1 OR last_seen >= ?) ORDER BY online DESC, last_seen DESC LIMIT 500'),
     messagesForOrg: q(`SELECT * FROM messages WHERE org = ? AND seq < ? ORDER BY seq DESC LIMIT ?`),
+    insertTrace: q(`INSERT INTO traces (id, org, sid, user, name, agent, host, verified, kind, scope, ts, created, bytes, e2e, body)
+      VALUES (:id, :org, :sid, :user, :name, :agent, :host, :verified, :kind, :scope, :ts, :created, :bytes, :e2e, :body)`),
+    traces: q(`SELECT * FROM traces WHERE org = :org AND seq < :before AND created >= :since
+        AND (:scope IS NULL OR scope = :scope) AND (:user IS NULL OR user = :user COLLATE NOCASE) AND (:sid IS NULL OR sid = :sid)
+        AND (:kinds IS NULL OR kind IN (SELECT value FROM json_each(:kinds)))
+      ORDER BY seq DESC LIMIT :limit`),
+    deleteOldTraces: q('DELETE FROM traces WHERE created < ?'),
+    traceStats: q('SELECT count(*) AS traces, count(DISTINCT sid) AS tracing_sessions FROM traces WHERE org = ? AND created >= ?'),
     stats: q(`SELECT count(*) AS total, sum(e2e) AS e2e,
         sum(CASE WHEN status IN ('queued', 'sent') THEN 1 ELSE 0 END) AS pending,
         count(DISTINCT from_user) AS senders
@@ -105,11 +124,27 @@ export function openStore(path = ':memory:', { keepPlaintext = false } = {}) {
       const { n } = stmts.countPending.get(org, sid);
       if (n > limit) stmts.expireOldest.run(org, sid, n - limit);
     },
-    sweep({ queueTtlMs, historyMs }) {
+    insertTrace(t) {
+      stmts.insertTrace.run({
+        id: t.id, org: t.org, sid: t.from.sid, user: t.from.user, name: t.from.name, agent: t.from.agent || null,
+        host: t.from.host || null, verified: t.from.verified ? 1 : 0, kind: t.kind, scope: t.scope || null,
+        ts: t.ts, created: Date.now(), bytes: t.bytes, e2e: t.e2e ? 1 : 0,
+        body: JSON.stringify(t.e2e ? { e2e: t.e2e } : t.body),
+      });
+    },
+    traces(org, { scope = null, user = null, sid = null, kinds = null, since = 0, before = Number.MAX_SAFE_INTEGER, limit = 50 } = {}) {
+      return stmts.traces.all({
+        org, scope, user, sid, kinds: kinds?.length ? JSON.stringify(kinds) : null,
+        since, before, limit: Math.max(1, Math.min(limit, 500)),
+      });
+    },
+    sweep({ queueTtlMs, historyMs, traceMs = historyMs }) {
       const now = Date.now();
       stmts.expireQueued.run(now - queueTtlMs);
       stmts.deleteOldMessages.run(now - historyMs);
-      stmts.deleteOldSessions.run(now - historyMs);
+      // Sessions stay as long as anything still refers to them.
+      stmts.deleteOldSessions.run(now - Math.max(historyMs, traceMs));
+      stmts.deleteOldTraces.run(now - traceMs);
     },
     // Panel queries
     sessionsForOrg(org, since) {
@@ -119,7 +154,7 @@ export function openStore(path = ':memory:', { keepPlaintext = false } = {}) {
       return stmts.messagesForOrg.all(org, before, Math.min(limit, 500));
     },
     stats(org, since) {
-      return stmts.stats.get(org, since);
+      return { ...stmts.stats.get(org, since), ...stmts.traceStats.get(org, since) };
     },
     close() {
       db.close();

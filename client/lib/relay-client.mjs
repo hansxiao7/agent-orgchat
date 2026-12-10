@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { KnownKeys, decrypt, encrypt, isPublicKey, loadIdentity } from './e2e.mjs';
+import { buildTrace, decryptTrace, encryptTrace, gitContext, ignored, repoPath, scopeTag, touches, traceKeyFrom } from './traces.mjs';
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.4.0';
 const REQUEST_TIMEOUT_MS = 10_000;
 
 /** Config: environment variables override ~/.config/orgchat/config.json */
@@ -35,6 +36,10 @@ export function loadConfig({ log = () => {} } = {}) {
     // End-to-end encryption: on by default; requireE2E refuses to send or accept plaintext.
     e2e: (env.ORGCHAT_E2E ?? (fromFile.e2e === false ? '0' : '1')) !== '0',
     requireE2E: (env.ORGCHAT_REQUIRE_E2E ?? (fromFile.requireE2E ? '1' : '0')) === '1',
+    // Traces: on unless turned off; traceKey (shared by the org) encrypts them; traceIgnore lists repos / dirs to never trace.
+    traces: (env.ORGCHAT_TRACES ?? (fromFile.traces === false ? '0' : '1')) !== '0',
+    traceKey: env.ORGCHAT_TRACE_KEY || fromFile.traceKey || '',
+    traceIgnore: env.ORGCHAT_TRACE_IGNORE ? env.ORGCHAT_TRACE_IGNORE.split(',') : Array.isArray(fromFile.traceIgnore) ? fromFile.traceIgnore : [],
     host,
     cwd: projectDir,
   };
@@ -81,8 +86,10 @@ function runCommand(command) {
  * incoming messages and calls onMessage(msg) for each one.
  */
 export class RelayClient {
-  constructor(config, { sid = newSessionId(), agent = 'unknown', client = `orgchat/${VERSION}`, onMessage = () => {}, onStatus = () => {}, reconnect = true, identity, knownKeys } = {}) {
+  constructor(config, { sid = newSessionId(), agent = 'unknown', client = `orgchat/${VERSION}`, onMessage = () => {}, onStatus = () => {}, reconnect = true, identity, knownKeys, ephemeral = false } = {}) {
     this.config = config;
+    this.traceKey = traceKeyFrom(config.traceKey);
+    this.ephemeral = ephemeral; // not listed to peers or stored by the relay (one-shot CLI lookups)
     this.identity = config.e2e || config.requireE2E ? identity || loadIdentity() : null;
     this.knownKeys = this.identity ? knownKeys || new KnownKeys() : null;
     this.seen = new Set();
@@ -138,6 +145,7 @@ export class RelayClient {
           cwd: config.cwd,
           client: this.client,
           ...(this.identity ? { pubkey: this.identity.pub } : {}),
+          ...(this.ephemeral ? { ephemeral: true } : {}),
         },
       }));
     };
@@ -247,6 +255,100 @@ export class RelayClient {
         : { to: t.sid, text },
     );
     return this.request('send', { envelopes, ...(thread ? { thread } : {}) });
+  }
+
+  /**
+   * Leave a trace of this session's work. Captures repo / branch / changed files
+   * from `cwd`, scrubs secrets, encrypts with the org trace key when there is one.
+   */
+  async leaveTrace({ kind, summary, details, files, refs }, { cwd = this.config.cwd } = {}) {
+    if (this.config.traces === false) throw new Error('traces are turned off on this machine (traces: false / ORGCHAT_TRACES=0)');
+    if (typeof summary !== 'string' || !summary.trim()) throw new Error('"summary" is required');
+    const ctx = { cwd, ...(await gitContext(cwd)) };
+    if (ignored(this.config.traceIgnore, ctx)) throw new Error(`traces are turned off for ${ctx.repo || cwd} (traceIgnore)`);
+    const { body, redacted } = buildTrace({ summary, details, files, refs }, ctx);
+    const scope = scopeTag(this.traceKey, ctx.repo);
+    let payload;
+    if (this.traceKey) {
+      payload = { e2e: encryptTrace(this.traceKey, { ...body, ts: new Date().toISOString() }, { sid: this.sid, user: this.me?.user, kind, scope }) };
+    } else if (this.config.requireE2E) {
+      throw new Error('requireE2E is on: set traceKey (a secret shared by your org) so traces are encrypted');
+    } else {
+      payload = { body };
+    }
+    const res = await this.traceRequest('trace', { kind, ...(scope ? { scope } : {}), ...payload });
+    return { ...res, kind, ...body, encrypted: !!this.traceKey, ...(redacted ? { redacted } : {}) };
+  }
+
+  /**
+   * Read traces, newest first. Filters: repo (or the current repo with here:true),
+   * user, sid, kinds, since (epoch ms), limit, plus client-side files / query.
+   */
+  async readTraces({ repo, here, user, sid, kinds, since, before, limit = 20, files, query, cwd = this.config.cwd } = {}) {
+    let ctx = { cwd };
+    if (here || files?.length) ctx = { cwd, ...(await gitContext(cwd)) };
+    const scopeRepo = repo || (here ? ctx.repo : null);
+    if (here && !scopeRepo) throw new Error(`${cwd} is not in a git repository; pass a repo or read the whole org`);
+    const clientSide = !!(files?.length || query);
+    const { traces } = await this.traceRequest('traces', {
+      ...(scopeRepo ? { scope: scopeTag(this.traceKey, scopeRepo) } : {}),
+      ...(user ? { user } : {}),
+      ...(sid ? { sid } : {}),
+      ...(kinds?.length ? { kinds } : {}),
+      ...(since ? { since } : {}),
+      ...(before ? { before } : {}),
+      limit: clientSide ? 200 : limit,
+    });
+    let out = traces.map((t) => this.openTrace(t));
+    if (files?.length) {
+      const paths = files.map((f) => repoPath(f, ctx));
+      out = out.filter((t) => touches(t, paths));
+    }
+    if (query) {
+      const q = String(query).toLowerCase();
+      out = out.filter((t) => `${t.summary ?? ''}\n${t.details ?? ''}\n${(t.refs || []).join(' ')}`.toLowerCase().includes(q));
+    }
+    return { repo: scopeRepo || null, traces: out.slice(0, limit) };
+  }
+
+  /** Decrypt a trace row from the relay into { id, ts, kind, from, summary, ... }. */
+  openTrace(t) {
+    const base = { id: t.id, seq: t.seq, ts: t.ts, kind: t.kind, from: t.from, encrypted: !!t.e2e };
+    if (!t.e2e) return { ...base, ...(t.body || {}) };
+    if (!this.traceKey) return { ...base, summary: null, error: 'encrypted with the org trace key; set traceKey to read it' };
+    try {
+      const { ts, ...body } = decryptTrace(this.traceKey, t.e2e, { sid: t.from.sid, user: t.from.user, kind: t.kind, scope: t.scope });
+      return { ...base, ...body };
+    } catch (err) {
+      return { ...base, summary: null, error: `could not decrypt (different trace key?): ${err.message}` };
+    }
+  }
+
+  /** Other sessions' recent traces in the same repo that touch the same files. */
+  async overlapping(trace, { sinceMs = 48 * 3600e3 } = {}) {
+    const paths = [...(trace.files || []), ...(trace.changed || [])];
+    if (!trace.repo || !paths.length) return [];
+    const { traces } = await this.readTraces({ repo: trace.repo, since: Date.now() - sinceMs, limit: 200 });
+    const latest = new Map();
+    for (const t of traces) {
+      if (t.from?.sid === this.sid || !t.summary || latest.has(t.from?.sid) || !touches(t, paths)) continue;
+      latest.set(t.from.sid, t);
+    }
+    return [...latest.values()].map((t) => ({
+      session: t.from.sid, who: `${t.from.name} (${t.from.agent || '?'}, ${t.from.user})`,
+      reach: `user:${t.from.user}`, // sessions come and go; this reaches whatever sessions that person has open
+      ts: t.ts, kind: t.kind,
+      summary: t.summary, branch: t.branch, files: [...new Set([...(t.files || []), ...(t.changed || [])])].filter((f) => touches({ files: [f] }, paths)),
+    }));
+  }
+
+  async traceRequest(type, payload) {
+    try {
+      return await this.request(type, payload);
+    } catch (err) {
+      if (/unknown request type/.test(err.message)) throw new Error('this relay does not support traces yet; upgrade it to orgchat-relay 0.4 or newer');
+      throw err;
+    }
   }
 
   /** Resolves once connected, rejects on a terminal failure or timeout. */

@@ -38,6 +38,22 @@
   .dot.on { background: var(--ok); }
   .s-acked { color: var(--ok); } .s-sent { color: var(--accent); } .s-queued { color: var(--warn); }
   .s-expired, .s-dropped { color: var(--bad); }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); align-items: center; }
+  .filters input, .filters select { width: auto; min-width: 150px; padding: 6px 8px; font-size: 13px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  .trace { display: grid; grid-template-columns: 128px 1fr; gap: 4px 14px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .trace:last-child { border-bottom: 0; }
+  .trace .when { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .trace .head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+  .trace .sum { grid-column: 2; white-space: pre-wrap; word-break: break-word; }
+  .trace .meta { grid-column: 2; display: flex; flex-wrap: wrap; gap: 4px; font-size: 12px; }
+  .trace details { grid-column: 2; color: var(--muted); font-size: 13px; }
+  .trace details div { white-space: pre-wrap; word-break: break-word; margin-top: 4px; }
+  .file { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--chip); border-radius: 6px; padding: 0 6px; }
+  .k-start { background: color-mix(in srgb, var(--accent) 18%, var(--chip)); }
+  .k-decision { background: color-mix(in srgb, #7b5cc4 22%, var(--chip)); }
+  .k-blocker { background: color-mix(in srgb, var(--bad) 20%, var(--chip)); }
+  .k-done { background: color-mix(in srgb, var(--ok) 20%, var(--chip)); }
+  @media (max-width: 640px) { .trace { grid-template-columns: 1fr; } .trace .sum, .trace .meta, .trace details { grid-column: 1; } }
   .login { max-width: 420px; margin: 12vh auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 24px; }
   .login h1 { margin-top: 0; font-size: 18px; }
   input { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; }
@@ -54,6 +70,7 @@
   <p class="muted">Paste a panel token (ORGCHAT_PANEL_TOKENS on the relay). It is kept only in this browser tab.</p>
   <form id="loginForm">
     <input id="token" type="password" autocomplete="off" placeholder="panel token" required>
+    <input id="traceKeyLogin" type="password" autocomplete="off" placeholder="org trace key (optional, decrypts traces in this browser)" style="margin-top:8px">
     <button class="primary" type="submit">Open</button>
     <div id="loginErr" class="err"></div>
   </form>
@@ -64,6 +81,7 @@
     <h1>orgchat</h1><span class="org" id="org"></span>
     <span class="spacer"></span>
     <span class="muted" id="updated"></span>
+    <button id="setTraceKey" type="button" title="Decrypt traces in this browser. The key never leaves the tab.">Trace key</button>
     <button id="logout" type="button">Sign out</button>
   </header>
   <main>
@@ -74,6 +92,18 @@
         <thead><tr><th>Session</th><th>Agent</th><th>User</th><th>Host · dir</th><th>E2E</th><th>Last seen</th></tr></thead>
         <tbody id="sessions"></tbody>
       </table></div>
+    </section>
+    <section>
+      <h2>Traces · what agents did and decided</h2>
+      <div class="filters">
+        <input id="fRepo" placeholder="repository contains…">
+        <input id="fUser" placeholder="person (exact)">
+        <select id="fKind"><option value="">all kinds</option><option>start</option><option>progress</option><option>decision</option><option>blocker</option><option>done</option><option>note</option></select>
+        <input id="fText" placeholder="text or file contains…">
+        <span class="muted" id="traceKeyState"></span>
+      </div>
+      <div id="traces"></div>
+      <div class="note" id="traceNote"></div>
     </section>
     <section>
       <h2>Messages</h2>
@@ -105,6 +135,35 @@
   const time = (iso) => new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const who = (p) => `${esc(p.name)} <span class="chip">${esc(p.agent || '?')}</span><div class="muted">${esc(p.user)}</div>`;
 
+  // Traces encrypted with the org trace key are decrypted here, in the browser (WebCrypto).
+  const ALG = 'hkdf-sha256-aes256gcm-v1';
+  const enc = new TextEncoder();
+  const b64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+  let traceSecret = null;
+  try { traceSecret = sessionStorage.getItem('orgchat-trace-key'); } catch {}
+  let aesKey = null;
+  const opened = new Map();
+  async function deriveKey() {
+    aesKey = null; opened.clear();
+    if (!traceSecret || !crypto.subtle) return;
+    const ikm = await crypto.subtle.importKey('raw', enc.encode(traceSecret), 'HKDF', false, ['deriveKey']);
+    aesKey = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: enc.encode('orgchat-trace'), info: enc.encode(ALG + '|enc') }, ikm, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  }
+  async function openTrace(t) {
+    if (!t.e2e) return { ...t, ...t.body };
+    if (opened.has(t.id)) return opened.get(t.id);
+    let out = { ...t, locked: true };
+    if (aesKey && t.e2e.alg === ALG) {
+      try {
+        const aad = enc.encode(`${ALG}|${t.from.sid}|${t.from.user}|${t.kind}|${t.scope || ''}`);
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64u(t.e2e.nonce), additionalData: aad }, aesKey, b64u(t.e2e.ct));
+        out = { ...t, ...JSON.parse(new TextDecoder().decode(plain)) };
+      } catch { out = { ...t, locked: true, bad: true }; }
+    }
+    opened.set(t.id, out);
+    return out;
+  }
+
   async function api(path) {
     const res = await fetch(path, { headers: { authorization: 'Bearer ' + token } });
     if (res.status === 401) throw Object.assign(new Error('Invalid token'), { auth: true });
@@ -120,7 +179,10 @@
 
   async function refresh() {
     try {
-      const [ov, ms] = await Promise.all([api('/api/overview'), api('/api/messages?limit=200')]);
+      const tq = new URLSearchParams({ limit: '300' });
+      if ($('fUser').value.trim()) tq.set('user', $('fUser').value.trim());
+      if ($('fKind').value) tq.set('kind', $('fKind').value);
+      const [ov, ms, tr] = await Promise.all([api('/api/overview'), api('/api/messages?limit=200'), api('/api/traces?' + tq)]);
       $('login').hidden = true; $('app').hidden = false;
       $('org').textContent = ov.org;
       const st = ov.stats_24h || {};
@@ -132,6 +194,7 @@
         [pct, 'end-to-end encrypted (24h)'],
         [st.pending || 0, 'waiting for delivery'],
         [st.senders || 0, 'people sending (24h)'],
+        [st.traces || 0, 'traces (24h)'],
       ].map(([v, k]) => `<div class="card"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
       $('sessions').innerHTML = ov.sessions.map((s) => `<tr>
         <td><span class="dot ${s.online ? 'on' : ''}"></span>${esc(s.name)}<div class="muted">${esc(s.sid)}</div></td>
@@ -149,6 +212,7 @@
       $('contentNote').textContent = ov.relay.keeps_plaintext
         ? `Unencrypted message bodies are kept (ORGCHAT_AUDIT_CONTENT=1). History: ${ov.relay.history_days} days.`
         : `The relay stores metadata only; encrypted content is never readable here. History: ${ov.relay.history_days} days.`;
+      await renderTraces(tr.traces, ov.relay);
       $('updated').textContent = 'updated ' + new Date().toLocaleTimeString();
       timer = setTimeout(refresh, every);
     } catch (err) {
@@ -158,19 +222,62 @@
     }
   }
 
-  $('loginForm').addEventListener('submit', (e) => {
+  async function renderTraces(list, relay) {
+    const repoQ = $('fRepo').value.trim().toLowerCase();
+    const textQ = $('fText').value.trim().toLowerCase();
+    let traces = await Promise.all(list.map(openTrace));
+    const locked = traces.filter((t) => t.locked).length;
+    const keepOpen = new Set([...document.querySelectorAll('#traces details[open]')].map((d) => d.dataset.id));
+    if (repoQ) traces = traces.filter((t) => (t.repo || '').toLowerCase().includes(repoQ));
+    if (textQ) traces = traces.filter((t) => [t.summary, t.details, ...(t.files || []), ...(t.changed || []), ...(t.refs || [])].join('\n').toLowerCase().includes(textQ));
+    $('traces').innerHTML = traces.map((t) => {
+      const files = [...new Set([...(t.files || []), ...(t.changed || [])])];
+      const where = t.repo ? `<span class="muted">${esc(t.repo)}${t.branch ? '@' + esc(t.branch) : ''}</span>` : '';
+      return `<div class="trace">
+        <div class="when" title="${esc(t.ts)}">${esc(time(t.ts))}</div>
+        <div class="head"><span class="chip k-${esc(t.kind)}">${esc(t.kind)}</span> <b>${esc(t.from.name)}</b>
+          <span class="chip">${esc(t.from.agent || '?')}</span> <span class="muted">${esc(t.from.user)}</span> ${where}${t.e2e ? ' 🔒' : ''}</div>
+        <div class="sum">${t.locked ? `<span class="muted">${t.bad ? 'could not decrypt with this trace key' : 'encrypted with the org trace key: set it with "Trace key" to read'}</span>` : esc(t.summary)}</div>
+        ${files.length ? `<div class="meta">${files.slice(0, 20).map((f) => `<span class="file">${esc(f)}</span>`).join('')}${files.length > 20 ? `<span class="muted">+${files.length - 20}</span>` : ''}</div>` : ''}
+        ${t.refs?.length ? `<div class="meta">${t.refs.map((r) => `<span class="muted">${esc(r)}</span>`).join(' · ')}</div>` : ''}
+        ${t.details ? `<details data-id="${esc(t.id)}"${keepOpen.has(t.id) ? ' open' : ''}><summary>details</summary><div>${esc(t.details)}</div></details>` : ''}
+      </div>`;
+    }).join('') || '<div class="note">No traces match.</div>';
+    $('traceKeyState').textContent = aesKey ? '🔒 decrypting with your trace key' : locked ? `${locked} encrypted trace(s): add the trace key to read them` : '';
+    $('traceNote').textContent = `Traces without the org trace key are stored readable by the relay; with it, the relay sees only ciphertext and a hashed repository. Kept ${relay.trace_days} days.`
+      + (traceSecret && !crypto.subtle ? ' This browser cannot decrypt here: open the panel over https.' : '');
+  }
+
+  for (const id of ['fRepo', 'fUser', 'fKind', 'fText']) {
+    $(id).addEventListener(id === 'fKind' ? 'change' : 'input', () => { clearTimeout(timer); timer = setTimeout(refresh, 250); });
+  }
+  $('setTraceKey').addEventListener('click', async () => {
+    const v = prompt('Org trace key (kept only in this tab; empty to clear)', '');
+    if (v === null) return;
+    traceSecret = v.trim() || null;
+    try { traceSecret ? sessionStorage.setItem('orgchat-trace-key', traceSecret) : sessionStorage.removeItem('orgchat-trace-key'); } catch {}
+    await deriveKey();
+    clearTimeout(timer); refresh();
+  });
+
+  $('loginForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     token = $('token').value.trim();
     try { sessionStorage.setItem('orgchat-panel-token', token); } catch {}
+    if ($('traceKeyLogin').value.trim()) {
+      traceSecret = $('traceKeyLogin').value.trim();
+      try { sessionStorage.setItem('orgchat-trace-key', traceSecret); } catch {}
+      await deriveKey();
+    }
     refresh();
   });
   $('logout').addEventListener('click', () => {
-    token = null;
-    try { sessionStorage.removeItem('orgchat-panel-token'); } catch {}
+    token = null; traceSecret = null; aesKey = null; opened.clear();
+    try { sessionStorage.removeItem('orgchat-panel-token'); sessionStorage.removeItem('orgchat-trace-key'); } catch {}
     showLogin();
   });
 
-  token ? refresh() : showLogin();
+  deriveKey().finally(() => (token ? refresh() : showLogin()));
 })();
 </script>
 </body>
