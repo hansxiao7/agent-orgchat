@@ -19,6 +19,21 @@ PUPPETEER_CORE=/path/to/puppeteer-core node docs/demo/video/render.mjs --stills 
 
 `start-panes.sh` expects `docs/demo/workspace/{alice,bob,common}.env` and a `bin/orgchat` wrapper (gitignored).
 
+## Traces launch video, 0.4 (`docs/media/orgchat-traces-launch.mp4`)
+
+Same renderer, its own scenes in `video-traces/`. The Claude Code session is real (one run, unedited apart from speed-ups and a cut of the ~40 s spent waiting for Alice's reply); the panel runs on demo data.
+
+```bash
+# 1. raw recordings (demo relay on :18800 as above, plus ORGCHAT_PANEL_TOKENS=acme=panel)
+docs/demo/setup-traces.sh                          # two clones of acme/api + the traces Alice's and Carol's agents left
+vhs docs/demo/beat3-traces.tape                    # Bob's Claude Code (left) asks Alice's terminal (right); see start-panes-traces.sh
+PUPPETEER_CORE=/path/to/puppeteer-core node docs/demo/beat4-traces-panel.mjs
+# 2. the video (51 s); delete docs/demo/out/video-src/beat3 after re-recording
+PUPPETEER_CORE=/path/to/puppeteer-core node docs/demo/video/render.mjs --video docs/demo/video-traces
+```
+
+If the real session takes a different path or different timing, retime `b3Src`, the camera keyframes and the rings in `video-traces/scenes.js` (the recording timestamps are noted next to `b3Src`).
+
 ## Panel GIF (`docs/media/beat2-panel.gif`)
 
 `edit.mjs` cuts a raw recording into captioned beats: `node docs/demo/edit.mjs docs/demo/beat2-panel.json`.

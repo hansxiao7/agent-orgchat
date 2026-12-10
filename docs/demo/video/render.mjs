@@ -5,8 +5,11 @@
 //
 //   PUPPETEER_CORE=/path/to/puppeteer-core node docs/demo/video/render.mjs
 //   ... render.mjs --stills 3,9,15     # just a few frames, for checking
+//   ... render.mjs --video docs/demo/video-traces   # another video (its own index.html + scenes.js)
 //
-// Inputs: docs/demo/out/beat1-ask.mp4 (VHS capture) and docs/demo/out/beat2-panel.mp4.
+// A video's scenes.js sets window.VIDEO = { DURATION, FPS, CUES, SOURCES?, OUTPUT? }:
+// SOURCES lists the recordings in docs/demo/out it shows ({ name, input, fps, seconds }),
+// OUTPUT the file name. Defaults: the 0.3 launch video's.
 
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
@@ -15,8 +18,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const outDir = path.resolve(here, '..', 'out');
+const videoArg = process.argv.indexOf('--video');
+const here = videoArg > 0 ? path.resolve(process.argv[videoArg + 1]) : path.dirname(fileURLToPath(import.meta.url));
+const soundtrack = path.join(path.dirname(fileURLToPath(import.meta.url)), 'soundtrack.mjs');
+const outDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'out');
 const srcDir = path.join(outDir, 'video-src');
 const require = createRequire(import.meta.url);
 const puppeteer = require(process.env.PUPPETEER_CORE || 'puppeteer-core');
@@ -31,8 +36,10 @@ function extract(name, input, fps, seconds) {
   fs.mkdirSync(dir, { recursive: true });
   execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', path.join(outDir, input), '-t', String(seconds), '-vf', `fps=${fps}`, '-q:v', '2', path.join(dir, '%05d.jpg')]);
 }
-extract('beat1', 'beat1-ask.mp4', 25, 33);
-extract('panel', 'beat2-panel.mp4', 10, 9);
+const DEFAULT_SOURCES = [
+  { name: 'beat1', input: 'beat1-ask.mp4', fps: 25, seconds: 33 },
+  { name: 'panel', input: 'beat2-panel.mp4', fps: 10, seconds: 9 },
+];
 
 // 2. Static server.
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.jpg': 'image/jpeg', '.png': 'image/png' };
@@ -56,7 +63,9 @@ await page.setViewport({ width: 1920, height: 1080, deviceScaleFactor: 1 });
 page.on('pageerror', (e) => console.error('page error:', e.message));
 await page.goto(`${base}/index.html`);
 await page.waitForFunction(() => window.VIDEO);
-const { DURATION, FPS, CUES } = await page.evaluate(() => window.VIDEO);
+const { DURATION, FPS, CUES, SOURCES = DEFAULT_SOURCES, OUTPUT = 'orgchat-launch.mp4' } = await page.evaluate(() => window.VIDEO);
+for (const s of SOURCES) extract(s.name, s.input, s.fps, s.seconds);
+// Frames load lazily from /src/, so extracting after the page is up is fine.
 
 if (stills) {
   for (const t of stills) {
@@ -86,9 +95,9 @@ server.close();
 // 4. Soundtrack + mux.
 const cuesFile = path.join(outDir, 'cues.json');
 fs.writeFileSync(cuesFile, JSON.stringify(CUES));
-const wav = path.join(outDir, 'soundtrack.wav');
-execFileSync('node', [path.join(here, 'soundtrack.mjs'), cuesFile, wav, String(DURATION)], { stdio: 'inherit' });
-const mp4 = path.join(outDir, 'orgchat-launch.mp4');
+const wav = path.join(outDir, OUTPUT.replace(/\.mp4$/, '') + '-soundtrack.wav');
+execFileSync('node', [soundtrack, cuesFile, wav, String(DURATION)], { stdio: 'inherit' });
+const mp4 = path.join(outDir, OUTPUT);
 execFileSync('ffmpeg', ['-v', 'error', '-y', '-framerate', String(FPS), '-i', path.join(frames, '%05d.jpg'), '-i', wav,
   '-c:v', 'libx264', '-preset', 'slow', '-crf', '17', '-pix_fmt', 'yuv420p', '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11', '-ar', '48000', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-shortest', mp4], { stdio: 'inherit' });
 console.log(`${mp4}: ${DURATION}s, ${(fs.statSync(mp4).size / 1024 / 1024).toFixed(1)} MB`);

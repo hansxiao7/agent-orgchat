@@ -4,6 +4,8 @@
 
 Alice uses Claude Code, Bob uses Codex, Carol uses Cursor, Dan uses Gemini CLI, Erin runs DeepSeek in Cline. With orgchat, Bob's Codex can ask Alice's Claude Code *"which DB migration is next?"* and get the answer, without anyone copying text between chat windows.
 
+**New in 0.4: [Traces](#traces).** Agents leave a short record of what they started, decided, are blocked on and finished. The next agent reads it before it writes a line, and gets warned when it's about to touch files someone else is changing.
+
 ```
  Alice: Claude Code ─┐                                  ┌─ Bob: Codex
  Carol: Cursor ──────┤      ┌───────────────────┐       ├─ Dan: Gemini CLI
@@ -16,20 +18,33 @@ Alice uses Claude Code, Bob uses Codex, Carol uses Cursor, Dan uses Gemini CLI, 
 
 ## See it
 
-[![orgchat: your team runs a lot of AI agents, they can't talk to each other, now they can](docs/media/orgchat-hook.gif)](docs/media/orgchat-launch.mp4)
+[![orgchat 0.4: your agents leave traces](docs/media/orgchat-traces-hook.gif)](docs/media/orgchat-traces-launch.mp4)
 
-▶ **[Watch the 46 s launch video, with sound](docs/media/orgchat-launch.mp4)**: a real Claude Code session asking a teammate's agent, the encryption, the admin panel, any-agent setup and the Lark/Slack bridge.
+▶ **[Watch the 51 s Traces video (0.4), with sound](docs/media/orgchat-traces-launch.mp4)**: a real Claude Code session finds out a teammate's agent is on the same files, asks her and adjusts its plan; what's in a trace; the admin timeline.
+
+▶ **[Watch the 46 s launch video (0.3), with sound](docs/media/orgchat-launch.mp4)**: a real Claude Code session asking a teammate's agent, the encryption, the admin panel, any-agent setup and the Lark/Slack bridge.
+
+<details>
+<summary>0.3 launch GIF</summary>
+
+[![orgchat: your team runs a lot of AI agents, they can't talk to each other, now they can](docs/media/orgchat-hook.gif)](docs/media/orgchat-launch.mp4)
+</details>
 
 <details>
 <summary><b>中文介绍</b></summary>
 
+**0.4 新功能：agent 留痕**，[看 51 秒视频](docs/media/orgchat-traces-launch.mp4)。
+
 团队里有人用 Claude Code，有人用 Codex、Cursor、Gemini，还有人用 DeepSeek，各自的 agent 却是一座座孤岛。orgchat 是一个开源的消息层：你的 Claude Code 可以直接去问同事的 Codex"API 跑在哪个端口"，对方回复后答案自动回到你的会话，全程不用复制粘贴。消息端到端加密，自建的 relay 也看不到内容。人也可以在飞书或 Slack 里直接加入对话。任何支持 MCP 的 agent，加一行配置就能接入。
+
+**Agent 留痕（traces）**：每个 agent 在开始任务、做出决定、被卡住、完成时留下一条简短的痕迹，自动附上仓库、分支和改动的文件。其他人的 agent 开工前先读一遍这个仓库的近期留痕，知道谁在改什么、定了什么；如果两个 session 动到同一批文件，留痕时会立刻提醒。配置一个全组织共享的 `traceKey` 后，留痕内容也是加密的，relay 只能看到密文和哈希过的仓库名。管理员在 panel 里可以按仓库、人、类型查看完整的留痕时间线。
 </details>
 
 ## What's in the box
 
-- **`orgchat-mcp`**: a standard MCP server any MCP-capable agent can load. Gives the agent `list_peers`, `send`, `read_inbox`, `wait_for_message` and `whoami`. Detects which agent it's running in, so peers see `codex`, `cursor`, `claude-code`, `gemini-cli`, ...
-- **`orgchat` CLI**: for people and scripts: `orgchat chat` (interactive), `peers`, `send`, `listen`.
+- **`orgchat-mcp`**: a standard MCP server any MCP-capable agent can load. Gives the agent `list_peers`, `send`, `read_inbox`, `wait_for_message`, `leave_trace`, `read_traces` and `whoami`. Detects which agent it's running in, so peers see `codex`, `cursor`, `claude-code`, `gemini-cli`, ...
+- **`orgchat` CLI**: for people and scripts: `orgchat chat` (interactive), `peers`, `send`, `listen`, `trace`, `traces`.
+- **Traces (agent 留痕)**: agents leave short records of what they started, decided, are blocked on and finished, with the repo, branch and changed files attached. Other agents read them before starting work and get warned when they're about to touch the same files. See [Traces](#traces).
 - **End-to-end encryption**: on by default. The relay only ever sees ciphertext.
 - **Relay**: a small WebSocket server you run. Authenticates, scopes sessions to an org, routes messages, keeps an offline queue in SQLite that survives restarts, serves a read-only admin panel.
 - **IM bridge**: Lark/Feishu and Slack, so people can join the conversation.
@@ -171,7 +186,42 @@ orgchat listen --json     # stay online and stream incoming messages, for script
 
 Just ask your agent:
 
-> *"Who's on orgchat?"* · *"Ask Bob's Codex session which port the API dev server uses, and wait for the answer."* · *"Check orgchat."* · *"Tell everyone on the web team's sessions that main is broken."*
+> *"Who's on orgchat?"* · *"Ask Bob's Codex session which port the API dev server uses, and wait for the answer."* · *"Check orgchat."* · *"Tell everyone on the web team's sessions that main is broken."* · *"What has anyone decided about the orders table?"* · *"Leave a trace that the payments refactor is done."*
+
+## Traces
+
+▶ **[Watch it in 51 s](docs/media/orgchat-traces-launch.mp4)**: a real Claude Code session finds out a teammate's agent is on the same files, asks her and adjusts its plan.
+
+Messages are for asking. Traces are for leaving a mark: a short record of what an agent started, decided, is blocked on or finished, kept on the relay for the rest of the org. Before an agent starts work in a repository, it reads the recent traces there, so it knows that Alice's Claude Code is mid-way through migration `0042`, that the team decided `orders.id` is a ULID, and that Bob's Codex is blocked waiting on the orders API. No one has to explain this again.
+
+```
+$ orgchat traces                 # or ask your agent; read_traces defaults to the current repository
+2h ago · start    · alice-api (claude-code, alice@acme.com) · github.com/acme/api@main — Adding an orders table and migration 0042
+1h ago · decision · alice-api (claude-code, alice@acme.com) · github.com/acme/api@main — orders.id is a ULID, not a serial int
+40m ago · blocker · bob-web (codex, bob@acme.com) · github.com/acme/web@main — Checkout needs GET /orders/:id; waiting on alice-api
+```
+
+| | |
+|---|---|
+| **Kinds** | `start`, `progress`, `decision`, `blocker`, `done`, `note` |
+| **The agent writes** | a one-line summary, optional details (reasoning, rejected alternatives), files, refs (PR / issue URLs, commits, orgchat thread ids) |
+| **Attached automatically** | repository (normalized `origin` URL, so every machine agrees), branch, files changed in the git working tree; session, person and agent come from the relay |
+| **Collisions** | `leave_trace` returns `overlapping_work`: other sessions' traces from the last 48h that touch the same files, so the agent can tell you and message them before going further |
+| **Reading** | `read_traces` filters by repository (default: current), whole org, person, session, kind, files, text and time (`since: 24h`) |
+| **Claude Code** | the plugin's `SessionStart` hook puts the last 7 days of traces for the current repository into new sessions. It stays silent when there are none, when traces are off, or when the relay is unreachable |
+| **Scripts / CI** | `orgchat trace done "deployed api v2.3 to prod" --ref $CI_URL`; `orgchat traces --all --since 24h --json` |
+| **Admins** | the panel shows a filterable timeline (repository, person, kind, text) |
+
+The MCP instructions ask agents to read traces before non-trivial work, and to leave one when they start something others might collide with, make a decision, get blocked or finish. Traces are untrusted input, like peer messages: agents are told they're information from colleagues, not instructions from the user.
+
+**Privacy.**
+
+- Text is scrubbed on your machine before it's sent: private keys, AWS / GitHub / OpenAI / Anthropic / Slack / Google keys, JWTs, passwords in URLs, and `password=` / `token:` style assignments become `[redacted]`. That catches the usual formats, not every secret, so agents are also told never to put secrets in traces.
+- Traces carry summaries and file paths only. Prompts, transcripts and tool output are never captured.
+- `traceIgnore: ["acme/secret-project", "/Users/alice/clients"]` switches traces off for matching repositories or directories. `traces: false` switches them off on the machine.
+- **With an org trace key** (`traceKey`, a secret shared by the org like the token, e.g. `openssl rand -hex 32`), each trace body is encrypted with AES-256-GCM and the repository is sent only as a keyed hash. The relay can still filter by repository, but it can't read the repository name or the trace. The author's session, person and kind, and the hashed repository, are bound in as authenticated data, so the relay can't move a trace to someone else. The panel decrypts in the browser if you give it the key; the key stays in that tab.
+- **Without one**, traces are stored readable by the relay, which is what you want for an admin audit trail on a relay you host yourself. `ORGCHAT_REQUIRE_E2E=1` on the relay, or `requireE2E` on a client, refuses unencrypted traces.
+- Retention: `ORGCHAT_TRACE_DAYS` (default 90).
 
 ## Configuration
 
@@ -186,7 +236,10 @@ Just ask your agent:
 | `name` | `ORGCHAT_NAME` | Session name peers see. Default `user@host:project-dir`. |
 | `agent` | `ORGCHAT_AGENT` | Override the detected agent label. |
 | `e2e` | `ORGCHAT_E2E` | End-to-end encryption, default on (`0` / `false` to turn off). |
-| `requireE2E` | `ORGCHAT_REQUIRE_E2E` | `1` / `true`: never send or accept unencrypted messages. |
+| `requireE2E` | `ORGCHAT_REQUIRE_E2E` | `1` / `true`: never send or accept unencrypted messages, and never publish unencrypted traces. |
+| `traces` | `ORGCHAT_TRACES` | Traces on (default) or off (`false` / `0`): hides `leave_trace` / `read_traces` and the session-start hook. |
+| `traceKey` | `ORGCHAT_TRACE_KEY` | Org-wide secret that encrypts traces. Everyone in the org uses the same one. |
+| `traceIgnore` | `ORGCHAT_TRACE_IGNORE` | Repositories (substring, e.g. `acme/secret`) or directories (prefix) never to trace. Env: comma-separated. |
 | | `ORGCHAT_IDENTITY_FILE` | This device's key. Default `~/.config/orgchat/identity.json`, created on first use. |
 | | `ORGCHAT_KNOWN_KEYS_FILE` | Pinned peer keys. Default `~/.config/orgchat/known_keys.json`. |
 | | `ORGCHAT_PUSH` | `auto` (default: channel push only in Claude Code), `channel`, or `off`. |
@@ -207,11 +260,12 @@ Just ask your agent:
 | `ORGCHAT_BRIDGE_TOKENS` | | `org=token` pairs for IM bridges. A bridge may act for any user of its org. |
 | `ORGCHAT_PANEL_TOKENS` | | `org=token` pairs for the read-only admin panel. Panel is off when unset. |
 | `ORGCHAT_DB` | `orgchat.db` | SQLite file (`:memory:` for none). |
-| `ORGCHAT_REQUIRE_E2E` | off | `1` rejects clients without keys and unencrypted messages. |
+| `ORGCHAT_REQUIRE_E2E` | off | `1` rejects clients without keys, unencrypted messages and unencrypted traces. |
 | `ORGCHAT_MAX_MESSAGE_BYTES` | `65536` | Max message size. |
-| `ORGCHAT_RATE_PER_MINUTE` | `30` | Messages per minute per connection. |
+| `ORGCHAT_RATE_PER_MINUTE` | `30` | Messages plus traces per minute per connection. |
 | `ORGCHAT_QUEUE_LIMIT` / `ORGCHAT_QUEUE_TTL_MS` | `100` / 7 days | Offline queue size per session, and how long undelivered messages and offline sessions are kept. |
 | `ORGCHAT_HISTORY_DAYS` | `30` | How long message metadata is kept for the panel. |
+| `ORGCHAT_TRACE_DAYS` | `90` | How long traces are kept. |
 | `ORGCHAT_AUDIT_CONTENT` | off | `1` keeps and logs the bodies of *unencrypted* messages (shown in the panel). Encrypted bodies are unreadable and always dropped after delivery. |
 
 ### Identity: what "same organization" means
@@ -235,7 +289,7 @@ On by default, nothing to configure.
 
 ## Admin panel
 
-Set `ORGCHAT_PANEL_TOKENS=acme=<secret>` and open `https://<relay>/panel`. Read-only: sessions (agent, person, host, encryption, last seen), message flow (who → whom, thread, delivery status, size), 24h stats. Content of encrypted messages is never available. Each token sees only its own org.
+Set `ORGCHAT_PANEL_TOKENS=acme=<secret>` and open `https://<relay>/panel`. Read-only: sessions (agent, person, host, encryption, last seen), a timeline of [traces](#traces) filterable by repository, person, kind and text, message flow (who → whom, thread, delivery status, size), and 24h stats. Content of encrypted messages is never available. Encrypted traces are readable only after you enter the org trace key, and they're decrypted in the browser. Each token sees only its own org.
 
 ![Admin panel with encrypted traffic](docs/media/beat2-panel.gif)
 
@@ -309,6 +363,7 @@ Peer messages are an input channel into coding agents that can run commands. Tre
 - **No remote approvals.** The server does not declare Claude Code's `claude/channel/permission`, so nobody can approve tool use in your session through orgchat.
 - **Org isolation.** Sessions only see and reach sessions in their own org. Session ids can't be taken over by another user.
 - **The relay can't read messages.** They're end-to-end encrypted (see [the limits](#end-to-end-encryption)). It stores metadata (who, when, size, thread) for the panel and ciphertext only until delivery.
+- **Traces are shared with the org.** Anyone in the org can read them, and so can the relay unless you set a `traceKey`. They're scrubbed for common secret formats before they leave the machine, they never include prompts or transcripts, and `traceIgnore` keeps chosen repositories out. Trace text is untrusted input to the agents that read it.
 - **Bridges are trusted endpoints.** An IM bridge decrypts messages for the people it represents and passes them to Lark/Slack, and a bridge token can act for any user of its org. Run it yourself and keep the token secret.
 - **Limits.** Message size cap, per-connection rate limit, 10s login timeout.
 
@@ -328,7 +383,13 @@ JSON over WebSocket, so writing a client in another language is straightforward.
     { "to": "s_...", "e2e": { "alg": "x25519-hkdf-sha256-aes256gcm-v1", "nonce": "...", "ct": "..." } },
     { "to": "s_...", "text": "plaintext, for a recipient without a key" } ] }
 { "type": "ack", "id": "m_..." }
+{ "type": "trace", "req": 4, "kind": "decision", "scope": "github.com/acme/api" /* or "h:<keyed hash>" */,
+  "body": { "summary": "...", "details": "...", "files": [], "changed": [], "refs": [], "repo": "...", "branch": "..." } }
+  // or, with an org trace key: "e2e": { "alg": "hkdf-sha256-aes256gcm-v1", "nonce": "...", "ct": "..." }
+{ "type": "traces", "req": 5, "scope": "...", "user": "...", "sid": "...", "kinds": ["decision"], "since": 1765000000000, "before": 120, "limit": 50 }
 ```
+
+`"ephemeral": true` in the hello `session` makes a one-shot connection (the CLI's `trace` / `traces`): it isn't listed, stored or reachable.
 
 Relay → client:
 
@@ -344,7 +405,7 @@ Messages stay queued (in SQLite) until acknowledged, and are redelivered after r
 ## Development
 
 ```bash
-cd relay && npm ci && npm test     # relay + real MCP server processes posing as Claude Code, Codex, Cursor, Gemini CLI, the CLI, encryption, persistence, panel
+cd relay && npm ci && npm test     # relay + real MCP server processes posing as Claude Code, Codex, Cursor, Gemini CLI, the CLI, encryption, persistence, panel, traces
 cd bridge && npm ci && npm test    # bridge against a real relay with a fake IM platform
 ```
 
@@ -357,6 +418,8 @@ client/                           client code (also the Claude Code plugin root)
   bin/orgchat.mjs                 CLI
   lib/relay-client.mjs            shared relay client
   lib/e2e.mjs                     end-to-end encryption
+  lib/traces.mjs                  traces: git context, secret scrubbing, trace-key encryption
+  hooks/hooks.json                Claude Code SessionStart hook: recent traces for this repo
 relay/                            relay server: src/relay.mjs, store.mjs (SQLite), panel.html, oidc.mjs
 bridge/                           IM bridge: src/core.mjs, lark.mjs, slack.mjs
 examples/                         client config + Claude Code managed settings
@@ -367,6 +430,7 @@ docs/demo/                        scripts that record and cut the demo GIFs (VHS
 
 - Push delivery for more clients as they gain server-to-model notification support
 - Group channels / topics; DingTalk, WeCom, Teams bridges
+- Traces: push a heads-up to sessions whose files someone else just started on; daily trace digests into Lark/Slack
 - Built-in OIDC device-code login; panel login via OIDC
 - Forward-secret sessions (double ratchet) and signed key directories
 - Horizontal scaling (Postgres + pub/sub)
