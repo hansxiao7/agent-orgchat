@@ -9,7 +9,7 @@ import path from 'node:path';
 import { KnownKeys, decrypt, encrypt, isPublicKey, loadIdentity } from './e2e.mjs';
 import { buildTrace, decryptTrace, encryptTrace, gitContext, ignored, repoPath, scopeTag, touches, traceKeyFrom, verification } from './traces.mjs';
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.4.1';
 const REQUEST_TIMEOUT_MS = 10_000;
 
 /** Config: environment variables override ~/.config/orgchat/config.json */
