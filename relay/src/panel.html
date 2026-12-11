@@ -53,6 +53,9 @@
   .k-decision { background: color-mix(in srgb, #7b5cc4 22%, var(--chip)); }
   .k-blocker { background: color-mix(in srgb, var(--bad) 20%, var(--chip)); }
   .k-done { background: color-mix(in srgb, var(--ok) 20%, var(--chip)); }
+  .v-unverified { color: var(--warn); } .v-failed { color: var(--bad); } .v-ok { color: var(--ok); }
+  .checks { grid-column: 2; font-size: 13px; margin-top: 2px; }
+  .checks div { word-break: break-word; } .checks code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
   @media (max-width: 640px) { .trace { grid-template-columns: 1fr; } .trace .sum, .trace .meta, .trace details { grid-column: 1; } }
   .login { max-width: 420px; margin: 12vh auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 24px; }
   .login h1 { margin-top: 0; font-size: 18px; }
@@ -229,16 +232,22 @@
     const locked = traces.filter((t) => t.locked).length;
     const keepOpen = new Set([...document.querySelectorAll('#traces details[open]')].map((d) => d.dataset.id));
     if (repoQ) traces = traces.filter((t) => (t.repo || '').toLowerCase().includes(repoQ));
-    if (textQ) traces = traces.filter((t) => [t.summary, t.details, ...(t.files || []), ...(t.changed || []), ...(t.refs || [])].join('\n').toLowerCase().includes(textQ));
+    if (textQ) traces = traces.filter((t) => [t.summary, t.details, ...(t.files || []), ...(t.changed || []), ...(t.refs || []), ...(t.verified || []).flatMap((c) => [c.what, c.how, c.against, c.result])].join('\n').toLowerCase().includes(textQ));
     $('traces').innerHTML = traces.map((t) => {
       const files = [...new Set([...(t.files || []), ...(t.changed || [])])];
       const where = t.repo ? `<span class="muted">${esc(t.repo)}${t.branch ? '@' + esc(t.branch) : ''}</span>` : '';
+      const checks = Array.isArray(t.verified) ? t.verified : [];
+      const failed = checks.filter((c) => c.ok === false).length;
+      const vtag = t.locked ? ''
+        : checks.length ? `<span class="chip ${failed ? 'v-failed' : 'v-ok'}">${failed ? `${failed} of ${checks.length} failed` : `${checks.length} check${checks.length === 1 ? '' : 's'}`}</span>`
+        : t.kind === 'done' || Array.isArray(t.verified) ? '<span class="chip v-unverified" title="The author recorded no check">unverified</span>' : '';
       return `<div class="trace">
         <div class="when" title="${esc(t.ts)}">${esc(time(t.ts))}</div>
-        <div class="head"><span class="chip k-${esc(t.kind)}">${esc(t.kind)}</span> <b>${esc(t.from.name)}</b>
+        <div class="head"><span class="chip k-${esc(t.kind)}">${esc(t.kind)}</span> ${vtag} <b>${esc(t.from.name)}</b>
           <span class="chip">${esc(t.from.agent || '?')}</span> <span class="muted">${esc(t.from.user)}</span> ${where}${t.e2e ? ' 🔒' : ''}</div>
         <div class="sum">${t.locked ? `<span class="muted">${t.bad ? 'could not decrypt with this trace key' : 'encrypted with the org trace key: set it with "Trace key" to read'}</span>` : esc(t.summary)}</div>
         ${files.length ? `<div class="meta">${files.slice(0, 20).map((f) => `<span class="file">${esc(f)}</span>`).join('')}${files.length > 20 ? `<span class="muted">+${files.length - 20}</span>` : ''}</div>` : ''}
+        ${checks.length ? `<div class="checks">${checks.map((c) => `<div><span class="${c.ok === false ? 'v-failed' : c.ok === true ? 'v-ok' : 'muted'}">${c.ok === false ? '✗' : c.ok === true ? '✓' : '•'}</span> ${esc(c.what)}${c.against ? ` <span class="chip">${esc(c.against)}</span>` : ''}${c.how ? ` <code class="muted">${esc(c.how)}</code>` : ''}: ${esc(c.result)}</div>`).join('')}</div>` : ''}
         ${t.refs?.length ? `<div class="meta">${t.refs.map((r) => `<span class="muted">${esc(r)}</span>`).join(' · ')}</div>` : ''}
         ${t.details ? `<details data-id="${esc(t.id)}"${keepOpen.has(t.id) ? ' open' : ''}><summary>details</summary><div>${esc(t.details)}</div></details>` : ''}
       </div>`;

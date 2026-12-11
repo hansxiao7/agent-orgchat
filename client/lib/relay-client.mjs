@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { KnownKeys, decrypt, encrypt, isPublicKey, loadIdentity } from './e2e.mjs';
-import { buildTrace, decryptTrace, encryptTrace, gitContext, ignored, repoPath, scopeTag, touches, traceKeyFrom } from './traces.mjs';
+import { buildTrace, decryptTrace, encryptTrace, gitContext, ignored, repoPath, scopeTag, touches, traceKeyFrom, verification } from './traces.mjs';
 
 export const VERSION = '0.4.0';
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -261,12 +261,12 @@ export class RelayClient {
    * Leave a trace of this session's work. Captures repo / branch / changed files
    * from `cwd`, scrubs secrets, encrypts with the org trace key when there is one.
    */
-  async leaveTrace({ kind, summary, details, files, refs }, { cwd = this.config.cwd } = {}) {
+  async leaveTrace({ kind, summary, details, files, refs, verified }, { cwd = this.config.cwd } = {}) {
     if (this.config.traces === false) throw new Error('traces are turned off on this machine (traces: false / ORGCHAT_TRACES=0)');
     if (typeof summary !== 'string' || !summary.trim()) throw new Error('"summary" is required');
     const ctx = { cwd, ...(await gitContext(cwd)) };
     if (ignored(this.config.traceIgnore, ctx)) throw new Error(`traces are turned off for ${ctx.repo || cwd} (traceIgnore)`);
-    const { body, redacted } = buildTrace({ summary, details, files, refs }, ctx);
+    const { body, redacted } = buildTrace({ summary, details, files, refs, verified }, ctx);
     const scope = scopeTag(this.traceKey, ctx.repo);
     let payload;
     if (this.traceKey) {
@@ -306,7 +306,7 @@ export class RelayClient {
     }
     if (query) {
       const q = String(query).toLowerCase();
-      out = out.filter((t) => `${t.summary ?? ''}\n${t.details ?? ''}\n${(t.refs || []).join(' ')}`.toLowerCase().includes(q));
+      out = out.filter((t) => [t.summary ?? '', t.details ?? '', ...(t.refs || []), ...(t.verified || []).flatMap((c) => [c.what, c.how, c.against, c.result])].join('\n').toLowerCase().includes(q));
     }
     return { repo: scopeRepo || null, traces: out.slice(0, limit) };
   }
@@ -338,6 +338,7 @@ export class RelayClient {
       session: t.from.sid, who: `${t.from.name} (${t.from.agent || '?'}, ${t.from.user})`,
       reach: `user:${t.from.user}`, // sessions come and go; this reaches whatever sessions that person has open
       ts: t.ts, kind: t.kind,
+      ...(verification(t) ? { verification: verification(t) } : {}), ...(t.verified?.length ? { verified: t.verified } : {}),
       summary: t.summary, branch: t.branch, files: [...new Set([...(t.files || []), ...(t.changed || [])])].filter((f) => touches({ files: [f] }, paths)),
     }));
   }

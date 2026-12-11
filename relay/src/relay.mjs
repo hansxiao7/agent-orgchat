@@ -79,6 +79,17 @@ function cleanTraceBody(b) {
     if (list.length) out[k] = list;
   }
   for (const k of ['repo', 'branch']) if (typeof b[k] === 'string' && b[k]) out[k] = clean(b[k], 200);
+  // What the author checked; an empty list (nothing checked) is kept.
+  if (Array.isArray(b.verified)) {
+    out.verified = b.verified.filter((c) => c && typeof c === 'object' && typeof c.what === 'string' && c.what.trim() && typeof c.result === 'string' && c.result.trim())
+      .slice(0, 20)
+      .map((c) => {
+        const v = {};
+        for (const [k, len] of [['what', 300], ['how', 500], ['against', 100], ['result', 500]]) if (typeof c[k] === 'string' && c[k]) v[k] = clean(c[k], len);
+        if (typeof c.ok === 'boolean') v.ok = c.ok;
+        return v;
+      });
+  }
   return out;
 }
 

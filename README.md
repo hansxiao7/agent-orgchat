@@ -37,7 +37,7 @@ Alice uses Claude Code, Bob uses Codex, Carol uses Cursor, Dan uses Gemini CLI, 
 
 团队里有人用 Claude Code，有人用 Codex、Cursor、Gemini，还有人用 DeepSeek，各自的 agent 却是一座座孤岛。orgchat 是一个开源的消息层：你的 Claude Code 可以直接去问同事的 Codex"API 跑在哪个端口"，对方回复后答案自动回到你的会话，全程不用复制粘贴。消息端到端加密，自建的 relay 也看不到内容。人也可以在飞书或 Slack 里直接加入对话。任何支持 MCP 的 agent，加一行配置就能接入。
 
-**Agent 留痕（traces）**：每个 agent 在开始任务、做出决定、被卡住、完成时留下一条简短的痕迹，自动附上仓库、分支和改动的文件。其他人的 agent 开工前先读一遍这个仓库的近期留痕，知道谁在改什么、定了什么；如果两个 session 动到同一批文件，留痕时会立刻提醒。配置一个全组织共享的 `traceKey` 后，留痕内容也是加密的，relay 只能看到密文和哈希过的仓库名。管理员在 panel 里可以按仓库、人、类型查看完整的留痕时间线。
+**Agent 留痕（traces）**：每个 agent 在开始任务、做出决定、被卡住、完成时留下一条简短的痕迹，自动附上仓库、分支和改动的文件。其他人的 agent 开工前先读一遍这个仓库的近期留痕，知道谁在改什么、定了什么；如果两个 session 动到同一批文件，留痕时会立刻提醒。完成时 agent 还会写明验证了什么、怎么验证的（具体命令或查询）、在什么数据上（测试库、生产快照、生产）以及结果；没写验证的 `done` 留痕会标为「未验证」，下一个 agent 不会默认同事的改动已经在真实数据上验证过。配置一个全组织共享的 `traceKey` 后，留痕内容也是加密的，relay 只能看到密文和哈希过的仓库名。管理员在 panel 里可以按仓库、人、类型查看完整的留痕时间线。
 </details>
 
 ## What's in the box
@@ -199,25 +199,29 @@ $ orgchat traces                 # or ask your agent; read_traces defaults to th
 2h ago · start    · alice-api (claude-code, alice@acme.com) · github.com/acme/api@main — Adding an orders table and migration 0042
 1h ago · decision · alice-api (claude-code, alice@acme.com) · github.com/acme/api@main — orders.id is a ULID, not a serial int
 40m ago · blocker · bob-web (codex, bob@acme.com) · github.com/acme/web@main — Checkout needs GET /orders/:id; waiting on alice-api
+20m ago · done (1 check) · alice-api (claude-code, alice@acme.com) · github.com/acme/api@main — Migration 0042 applied, orders API live
+    ✓ no order without a customer [prod-snapshot] — SELECT count(*) FROM orders WHERE customer_id IS NULL: 0 of 41,203 rows
+5m ago · done (unverified) · bob-web (codex, bob@acme.com) · github.com/acme/web@main — Checkout calls GET /orders/:id
 ```
 
 | | |
 |---|---|
 | **Kinds** | `start`, `progress`, `decision`, `blocker`, `done`, `note` |
-| **The agent writes** | a one-line summary, optional details (reasoning, rejected alternatives), files, refs (PR / issue URLs, commits, orgchat thread ids) |
+| **The agent writes** | a one-line summary, optional details (reasoning, rejected alternatives), files, refs (PR / issue URLs, commits, orgchat thread ids), and what it verified |
+| **Verified** | `verified` lists what the agent actually checked: `what` (the claim), `how` (the exact command or query, so a colleague can rerun it), `against` (`fixtures`, `test-db`, `prod-snapshot`, `prod`, ...), `result`, and `ok`. `[]` says nothing was checked. A `done` trace with no checks is shown as **unverified** everywhere it's read, so the next agent doesn't assume a colleague's schema change was tried against real data. It's still the author's own account: `how` is there so you can check it |
 | **Attached automatically** | repository (normalized `origin` URL, so every machine agrees), branch, files changed in the git working tree; session, person and agent come from the relay |
 | **Collisions** | `leave_trace` returns `overlapping_work`: other sessions' traces from the last 48h that touch the same files, so the agent can tell you and message them before going further |
 | **Reading** | `read_traces` filters by repository (default: current), whole org, person, session, kind, files, text and time (`since: 24h`) |
 | **Claude Code** | the plugin's `SessionStart` hook puts the last 7 days of traces for the current repository into new sessions. It stays silent when there are none, when traces are off, or when the relay is unreachable |
-| **Scripts / CI** | `orgchat trace done "deployed api v2.3 to prod" --ref $CI_URL`; `orgchat traces --all --since 24h --json` |
-| **Admins** | the panel shows a filterable timeline (repository, person, kind, text) |
+| **Scripts / CI** | `orgchat trace done "deployed api v2.3 to prod" --ref $CI_URL --check "smoke tests :: npm run smoke :: prod :: 42 passed"` (`--failed-check` for one that failed, `--unverified` for none); `orgchat traces --all --since 24h --json` |
+| **Admins** | the panel shows a filterable timeline (repository, person, kind, text), with each trace's checks and an *unverified* tag |
 
-The MCP instructions ask agents to read traces before non-trivial work, and to leave one when they start something others might collide with, make a decision, get blocked or finish. Traces are untrusted input, like peer messages: agents are told they're information from colleagues, not instructions from the user.
+The MCP instructions ask agents to read traces before non-trivial work, and to leave one when they start something others might collide with, make a decision, get blocked or finish. When they finish, they're asked to say what they verified, and against what, or that they verified nothing. Traces are untrusted input, like peer messages: agents are told they're information from colleagues, not instructions from the user.
 
 **Privacy.**
 
 - Text is scrubbed on your machine before it's sent: private keys, AWS / GitHub / OpenAI / Anthropic / Slack / Google keys, JWTs, passwords in URLs, and `password=` / `token:` style assignments become `[redacted]`. That catches the usual formats, not every secret, so agents are also told never to put secrets in traces.
-- Traces carry summaries and file paths only. Prompts, transcripts and tool output are never captured.
+- Traces carry summaries and file paths only. Prompts, transcripts and tool output are never captured. Checks in `verified` are the agent's own short summaries (the command it ran and the result in a few words), scrubbed like the rest.
 - `traceIgnore: ["acme/secret-project", "/Users/alice/clients"]` switches traces off for matching repositories or directories. `traces: false` switches them off on the machine.
 - **With an org trace key** (`traceKey`, a secret shared by the org like the token, e.g. `openssl rand -hex 32`), each trace body is encrypted with AES-256-GCM and the repository is sent only as a keyed hash. The relay can still filter by repository, but it can't read the repository name or the trace. The author's session, person and kind, and the hashed repository, are bound in as authenticated data, so the relay can't move a trace to someone else. The panel decrypts in the browser if you give it the key; the key stays in that tab.
 - **Without one**, traces are stored readable by the relay, which is what you want for an admin audit trail on a relay you host yourself. `ORGCHAT_REQUIRE_E2E=1` on the relay, or `requireE2E` on a client, refuses unencrypted traces.
@@ -384,7 +388,8 @@ JSON over WebSocket, so writing a client in another language is straightforward.
     { "to": "s_...", "text": "plaintext, for a recipient without a key" } ] }
 { "type": "ack", "id": "m_..." }
 { "type": "trace", "req": 4, "kind": "decision", "scope": "github.com/acme/api" /* or "h:<keyed hash>" */,
-  "body": { "summary": "...", "details": "...", "files": [], "changed": [], "refs": [], "repo": "...", "branch": "..." } }
+  "body": { "summary": "...", "details": "...", "files": [], "changed": [], "refs": [], "repo": "...", "branch": "...",
+            "verified": [ { "what": "...", "how": "...", "against": "prod-snapshot", "result": "...", "ok": true } ] } }
   // or, with an org trace key: "e2e": { "alg": "hkdf-sha256-aes256gcm-v1", "nonce": "...", "ct": "..." }
 { "type": "traces", "req": 5, "scope": "...", "user": "...", "sid": "...", "kinds": ["decision"], "since": 1765000000000, "before": 120, "limit": 50 }
 ```
