@@ -18,6 +18,9 @@ export const TRACE_KINDS = ['start', 'progress', 'decision', 'blocker', 'done', 
 export const TRACE_ALG = 'hkdf-sha256-aes256gcm-v1';
 const MAX_FILES = 100;
 const MAX_CHANGED = 50;
+const MAX_CHECKS = 20;
+// Fields of one entry in a trace's "verified" list, with their length caps.
+export const CHECK_FIELDS = { what: 300, how: 500, against: 100, result: 500 };
 
 // ---------------------------------------------------------------------------
 // git context
@@ -171,10 +174,31 @@ export function decryptTrace(key, envelope, binding) {
 const strings = (v, max, len) => (Array.isArray(v) ? v : v ? [v] : []).map((s) => String(s).trim()).filter(Boolean).slice(0, max).map((s) => s.slice(0, len));
 
 /**
+ * Normalize a "verified" list: what was checked, how, against what, and the
+ * result. Each entry needs what and result; ok is optional (true passed, false
+ * failed). An empty list is kept: it says "nothing was checked".
+ */
+export function cleanChecks(list, scrub = (s) => s) {
+  if (list === undefined || list === null) return undefined;
+  if (!Array.isArray(list)) throw new Error('"verified" must be a list of checks');
+  return list.slice(0, MAX_CHECKS).map((c, i) => {
+    if (!c || typeof c !== 'object') throw new Error(`"verified" entry ${i + 1} must be an object`);
+    const out = {};
+    for (const [k, len] of Object.entries(CHECK_FIELDS)) {
+      const v = typeof c[k] === 'string' ? scrub(c[k].trim()).slice(0, len) : '';
+      if (v) out[k] = v;
+    }
+    if (!out.what || !out.result) throw new Error(`"verified" entry ${i + 1} needs "what" and "result"`);
+    if (typeof c.ok === 'boolean') out.ok = c.ok;
+    return out;
+  });
+}
+
+/**
  * Assemble a trace body: scrub text, attach repo/branch/changed files and make
  * paths repo-relative. Returns { body, redacted }.
  */
-export function buildTrace({ summary, details, files, refs }, ctx) {
+export function buildTrace({ summary, details, files, refs, verified }, ctx) {
   let redacted = 0;
   const scrub = (s) => {
     const r = redact(s);
@@ -187,6 +211,8 @@ export function buildTrace({ summary, details, files, refs }, ctx) {
   if (f.length) body.files = f;
   const r = strings(refs, 20, 500).map(scrub);
   if (r.length) body.refs = r;
+  const checks = cleanChecks(verified, scrub);
+  if (checks) body.verified = checks;
   if (ctx.repo) body.repo = ctx.repo;
   if (ctx.branch) body.branch = ctx.branch;
   if (ctx.changed?.length) body.changed = ctx.changed.slice(0, MAX_CHANGED);
@@ -212,10 +238,31 @@ export function touches(t, paths) {
   return paths.some((p) => mine.some((f) => f === p || f.startsWith(p.replace(/\/?$/, '/')) || p.startsWith(f.replace(/\/?$/, '/'))));
 }
 
+/**
+ * How much of a trace was checked, for readers: "2 checks", "1 of 2 checks
+ * failed", "unverified" (a done trace that records no check, or any trace whose
+ * author said nothing was checked), or '' (nothing to say, or unreadable).
+ */
+export function verification(t) {
+  if (t.summary == null) return '';
+  const v = Array.isArray(t.verified) ? t.verified : [];
+  if (!v.length) return t.kind === 'done' || Array.isArray(t.verified) ? 'unverified' : '';
+  const failed = v.filter((c) => c.ok === false).length;
+  const n = `${v.length} check${v.length === 1 ? '' : 's'}`;
+  return failed ? `${failed} of ${n} failed` : n;
+}
+
+/** One check for humans: "✓ orders backfill [prod-snapshot] — SELECT count(*) …: 0 nulls in 41k rows" */
+export function checkLine(c) {
+  const mark = c.ok === false ? '✗' : c.ok === true ? '✓' : '•';
+  return `${mark} ${c.what}${c.against ? ` [${c.against}]` : ''}${c.how ? ` — ${c.how}` : ''}: ${c.result}`;
+}
+
 /** One line for humans: "2h ago · decision · alice-api (codex, alice) · github.com/acme/api@main — summary" */
 export function traceLine(t, now = Date.now()) {
   const s = Math.max(0, (now - Date.parse(t.ts)) / 1000);
   const ago = s < 60 ? `${Math.floor(s)}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
   const where = t.repo ? ` · ${t.repo}${t.branch ? '@' + t.branch : ''}` : '';
-  return `${ago} ago · ${t.kind} · ${t.from?.name} (${t.from?.agent || '?'}, ${t.from?.user})${where} — ${t.summary ?? '[encrypted]'}`;
+  const v = verification(t);
+  return `${ago} ago · ${t.kind}${v ? ` (${v})` : ''} · ${t.from?.name} (${t.from?.agent || '?'}, ${t.from?.user})${where} — ${t.summary ?? '[encrypted]'}`;
 }

@@ -13,6 +13,7 @@ import { RelayClient, newSessionId } from '../../client/lib/relay-client.mjs';
 import { loadIdentity, KnownKeys } from '../../client/lib/e2e.mjs';
 import {
   normalizeRemote, redact, gitContext, parseSince, traceKeyFrom, encryptTrace, decryptTrace, scopeTag, touches,
+  buildTrace, verification, checkLine, traceLine,
 } from '../../client/lib/traces.mjs';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'orgchat-traces-test-'));
@@ -393,6 +394,137 @@ test('CLI: trace, traces, and the hook-friendly --context mode', async () => {
       assert.deepEqual([r.code, r.stdout, r.stderr], [0, '', ''], JSON.stringify(over));
     }
     assert.equal((await run(['trace', 'nope', 'x'])).code, 1);
+  } finally {
+    await relay.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Verification: what an agent checked, how, against what, with what result
+// ---------------------------------------------------------------------------
+
+test('verified checks: built, scrubbed, bounded, and labelled for readers', () => {
+  const ctx = { repo: 'github.com/acme/api', branch: 'main', changed: [] };
+  const { body, redacted } = buildTrace({
+    summary: 'migration 0042 done',
+    verified: [
+      { what: 'no null customer_id', how: 'psql postgres://app:s3cretpw@db/x -c "SELECT count(*) …"', against: 'prod-snapshot', result: '0 of 41,203 rows', ok: true, extra: 'dropped' },
+      { what: 'down migration', result: 'not run' },
+    ],
+  }, ctx);
+  assert.equal(redacted, 1);
+  assert.deepEqual(body.verified[0], { what: 'no null customer_id', how: 'psql postgres://app:[redacted]@db/x -c "SELECT count(*) …"', against: 'prod-snapshot', result: '0 of 41,203 rows', ok: true });
+  assert.deepEqual(body.verified[1], { what: 'down migration', result: 'not run' });
+  assert.deepEqual(buildTrace({ summary: 'x', verified: [] }, ctx).body.verified, []); // "checked nothing" is kept
+  assert.equal(buildTrace({ summary: 'x' }, ctx).body.verified, undefined);
+  assert.throws(() => buildTrace({ summary: 'x', verified: [{ what: 'tests' }] }, ctx), /needs "what" and "result"/);
+  assert.throws(() => buildTrace({ summary: 'x', verified: 'yes' }, ctx), /must be a list/);
+  assert.equal(buildTrace({ summary: 'x', verified: Array(30).fill({ what: 'a', result: 'b' }) }, ctx).body.verified.length, 20);
+
+  assert.equal(verification({ kind: 'done', summary: 'x' }), 'unverified');
+  assert.equal(verification({ kind: 'progress', summary: 'x' }), '');
+  assert.equal(verification({ kind: 'progress', summary: 'x', verified: [] }), 'unverified');
+  assert.equal(verification({ kind: 'done', summary: null }), ''); // unreadable: can't say
+  assert.equal(verification({ kind: 'done', summary: 'x', verified: [{ what: 'a', result: 'b', ok: true }] }), '1 check');
+  assert.equal(verification({ kind: 'done', summary: 'x', verified: [{ what: 'a', result: 'b' }, { what: 'c', result: 'd', ok: false }] }), '1 of 2 checks failed');
+  assert.equal(checkLine(body.verified[0]), '✓ no null customer_id [prod-snapshot] — psql postgres://app:[redacted]@db/x -c "SELECT count(*) …": 0 of 41,203 rows');
+  assert.equal(checkLine({ what: 'a', result: 'b', ok: false }), '✗ a: b');
+  const line = traceLine({ kind: 'done', summary: 'shipped', ts: new Date().toISOString(), from: { name: 'n', agent: 'codex', user: 'u' } });
+  assert.match(line, /· done \(unverified\) · n \(codex, u\) — shipped$/);
+});
+
+test('verified checks survive the relay (plaintext, cleaned) and the trace key (encrypted)', async () => {
+  const { relay, url } = await startRelay();
+  const { dir } = makeRepo('verify');
+  const alice = await connect(url, { user: 'alice', cwd: dir });
+  // A raw client sending junk: the relay keeps only well-formed checks and known fields.
+  await alice.traceRequest('trace', {
+    kind: 'done', scope: 'github.com/acme/verify',
+    body: { summary: 'raw', verified: [{ what: 'a', result: 'b', ok: true, html: '<x>' }, { what: 'no result' }, 'nope', null, { what: 'c', how: 7, result: 'd', ok: 'yes' }] },
+  });
+  await alice.leaveTrace({ kind: 'done', summary: 'nothing checked', verified: [] });
+  await alice.leaveTrace({ kind: 'done', summary: 'not stated' });
+  const [notStated, nothing, raw] = (await alice.readTraces({ here: true })).traces;
+  assert.deepEqual(raw.verified, [{ what: 'a', result: 'b', ok: true }, { what: 'c', result: 'd' }]);
+  assert.deepEqual(nothing.verified, []);
+  assert.equal(notStated.verified, undefined);
+  assert.equal(verification(nothing), 'unverified');
+  assert.equal(verification(notStated), 'unverified');
+  assert.equal((await alice.readTraces({ here: true, query: 'no result' })).traces.length, 0);
+  assert.equal((await alice.readTraces({ here: true, query: 'raw' })).traces.length, 1);
+  alice.close();
+
+  const bob = await connect(url, { user: 'bob', cwd: dir, traceKey: 'k' });
+  const carol = await connect(url, { user: 'carol', cwd: dir, traceKey: 'k' });
+  await bob.leaveTrace({ kind: 'done', summary: 'backfill', verified: [{ what: 'orders backfilled', how: 'SELECT count(*)', against: 'prod', result: '0 missing', ok: true }] });
+  assert.doesNotMatch(JSON.stringify(relay.store.traces('acme', {})), /backfilled/);
+  const got = (await carol.readTraces({ here: true })).traces[0];
+  assert.deepEqual(got.verified, [{ what: 'orders backfilled', how: 'SELECT count(*)', against: 'prod', result: '0 missing', ok: true }]);
+  assert.equal((await carol.readTraces({ here: true, query: '0 missing' })).traces.length, 1);
+  bob.close();
+  carol.close();
+  await relay.close();
+});
+
+test('MCP: verified in leave_trace, read_traces and overlapping work', async () => {
+  const { relay, url } = await startRelay();
+  const { dir } = makeRepo('mcpverify');
+  const base = { ORGCHAT_RELAY_URL: url, ORGCHAT_TOKEN: 'acme-secret', CLAUDE_PROJECT_DIR: dir };
+  const alice = new Mcp({ ...base, ORGCHAT_USER: 'alice', ORGCHAT_NAME: 'alice-claude' });
+  const bob = new Mcp({ ...base, ORGCHAT_USER: 'bob', ORGCHAT_NAME: 'bob-codex' });
+  try {
+    await Promise.all([alice.init('claude-code'), bob.init('codex-mcp-client')]);
+    const schema = (await alice.rpc('tools/list')).result.tools.find((t) => t.name === 'leave_trace').inputSchema;
+    assert.deepEqual(schema.properties.verified.items.required, ['what', 'result']);
+
+    const bare = await alice.tool('leave_trace', { kind: 'done', summary: 'schema change for orders', files: ['src/db.js'] });
+    assert.match(bare.data.verified_hint, /unverified/);
+    const overlap = (await bob.tool('leave_trace', { kind: 'start', summary: 'orders API', files: ['src/db.js'] })).data.overlapping_work[0];
+    assert.equal(overlap.verification, 'unverified');
+
+    const checked = await alice.tool('leave_trace', {
+      kind: 'progress', summary: 'checked the orders schema change', files: ['src/db.js'],
+      verified: [{ what: 'no null customer_id', how: 'SELECT count(*) FROM orders WHERE customer_id IS NULL', against: 'prod-snapshot', result: '0 of 41,203', ok: true }],
+    });
+    assert.equal(checked.isError, false);
+    assert.equal(checked.data.verified_hint, undefined);
+    assert.equal(checked.data.recorded.verified[0].against, 'prod-snapshot');
+    assert.equal((await alice.tool('leave_trace', { kind: 'done', summary: 'x', verified: [{ what: 'tests' }] })).isError, true);
+
+    const read = (await bob.tool('read_traces', { user: 'alice' })).data.traces;
+    assert.deepEqual(read.map((t) => t.verification), ['1 check', 'unverified']);
+    assert.equal(read[0].verified[0].result, '0 of 41,203');
+    assert.equal((await bob.tool('leave_trace', { kind: 'progress', summary: 'more API', files: ['src/db.js'] })).data.overlapping_work[0].verification, '1 check');
+  } finally {
+    for (const c of [alice, bob]) c.proc.kill();
+    await relay.close();
+  }
+});
+
+test('CLI: --check, --failed-check, --unverified, and checks in listings and the session hook', async () => {
+  const { relay, url } = await startRelay();
+  const { dir } = makeRepo('cliverify');
+  const dev = path.join(TMP, 'cliverify-dev');
+  const env = { ...process.env, ORGCHAT_CONFIG: '/nonexistent', ORGCHAT_IDENTITY_FILE: path.join(dev, 'id.json'), ORGCHAT_KNOWN_KEYS_FILE: path.join(dev, 'kk.json'), ORGCHAT_RELAY_URL: url, ORGCHAT_TOKEN: 'acme-secret', ORGCHAT_USER: 'gina' };
+  const run = (args) => new Promise((resolve) => execFile(process.execPath, [path.join(BIN, 'orgchat.mjs'), ...args], { env, cwd: dir, timeout: 15000 }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr })));
+  try {
+    const t = await run(['trace', 'done', 'deployed api v2.3', '--check', 'smoke tests :: npm run smoke :: prod :: 42 passed', '--failed-check', 'p95 latency :: 480ms, budget 300ms']);
+    assert.equal(t.code, 0, t.stderr);
+    assert.equal((await run(['trace', 'done', 'refactor', '--unverified'])).code, 0);
+    assert.equal((await run(['trace', 'done', 'cleanup'])).code, 0);
+    assert.match((await run(['trace', 'done', 'x', '--check', 'only one part'])).stderr, /a check is "what :: result"/);
+    assert.match((await run(['trace', 'done', 'x', '--check', 'a :: b', '--unverified'])).stderr, /cannot be combined/);
+
+    const ls = (await run(['traces'])).stdout;
+    assert.match(ls, /done \(unverified\) · .* — cleanup/);
+    assert.match(ls, /done \(unverified\) · .* — refactor/);
+    assert.match(ls, /done \(1 of 2 checks failed\) · .* — deployed api v2.3/);
+    assert.match(ls, /✓ smoke tests \[prod\] — npm run smoke: 42 passed/);
+    assert.match(ls, /✗ p95 latency: 480ms, budget 300ms/);
+
+    const ctx = (await run(['traces', '--context'])).stdout;
+    assert.match(ctx, /done \(1 of 2 checks failed\).*\n    ✓ smoke tests/);
+    assert.match(ctx, /"unverified" means the author recorded no check/);
   } finally {
     await relay.close();
   }
